@@ -1,3 +1,5 @@
+import argparse
+import asyncio
 import glob
 import json
 import os
@@ -10,9 +12,15 @@ import time
 import urllib.request
 import wave
 import numpy as np
+from scipy.signal import resample_poly
+import websockets
 
 # --- 設定項目 ---
-STREAM_URL = "http://10.255.255.1:8001/radio.mp3"
+STREAM_MODE = "ws"  # "ws" (WebSocket 8002) または "http" (ffmpeg 8001)
+HTTP_STREAM_URL = "http://10.255.255.1:8001/radio.mp3"
+WS_STREAM_URL = "ws://10.255.255.1:8002"
+WS_INPUT_SAMPLE_RATE = 48000  # WebSocketサーバー側のサンプリングレート（48kHz）
+
 ADSB_URL = "http://10.255.255.1:8000/get-aircraft"
 APP_TOKEN = "your-secret-app-token"  # ← 実際のトークンに書き換えてください
 
@@ -29,7 +37,7 @@ MIN_SPEECH_SEC = 0.8
 CALLSIGN_MAP = {
     "ALL NIPPON": "ANA", "ALPHA": "ANA",
     "JAPAN AIR": "JAL", "JULIET": "JAL",
-    "SKYMARK": "SKY", "SHAMROCK": "SKY","STANDMARK": "SKY",  # ← "SKYMARK" が "SHAMROCK" に化けるのを補正！
+    "SKYMARK": "SKY", "SHAMROCK": "SKY", "STANDMARK": "SKY",
     "PEACH": "APJ",
     "JETSTAR": "JJP", "JET": "JJP",
     "FEDEX": "FDX",
@@ -37,11 +45,11 @@ CALLSIGN_MAP = {
     "KOREAN AIR": "KAL", "KOREAN": "KAL",
     "ASIANA": "AAR",
     "DELTA": "DAL",
-    "UNITED": "UAL", "UNIFORM": "UAL",    # ← "UNITED" が "UNIFORM" に化けるのを補正！
+    "UNITED": "UAL", "UNIFORM": "UAL",
     "AMERICAN": "AAL",
     "CATHAY": "CPA",
     "SINGAPORE": "SIA",
-    "EVA": "EVA", "DYNASTY": "CAL",       # ← チャイナエアラインのコールサインは "DYNASTY"！
+    "EVA": "EVA", "DYNASTY": "CAL",
     "CHINA SOUTHERN": "CSN", "CHINA EASTERN": "CES", "AIR CHINA": "CCA", "CHINA": "CCA",
     "STARFLYER": "SFJ", "AIR DO": "ADO", "SOLASEED": "SNJ"
 }
@@ -53,17 +61,20 @@ WORD_TO_DIGIT = {
     "SEVEN": "7", "EIGHT": "8", "NINE": "9", "NINER": "9"
 }
 
+
 def find_ggml_model() -> str:
     bins = glob.glob(os.path.join(MODEL_DIR, "*.bin"))
     if not bins:
         raise FileNotFoundError(f"{MODEL_DIR} に .bin モデルファイルが見つかりません。")
     return bins[0]
 
+
 def words_to_numbers(text: str) -> str:
     words = re.findall(r'[A-Z0-9]+|[^\w\s]', text.upper())
     converted = [WORD_TO_DIGIT.get(w, w) for w in words]
     joined = " ".join(converted)
     return re.sub(r'(?<=\b\d)\s+(?=\d\b)', '', joined)
+
 
 def extract_atc_info(text: str) -> dict:
     cleaned = words_to_numbers(text)
@@ -113,6 +124,7 @@ def get_live_adsb_aircraft() -> dict:
         pass
     return aircraft_dict
 
+
 def build_dynamic_prompt(live_aircraft: dict) -> str:
     spoken_callsigns = []
     for flight in list(live_aircraft.keys())[:25]:
@@ -128,61 +140,115 @@ def build_dynamic_prompt(live_aircraft: dict) -> str:
         f"Flight level, descend, climb, maintain, cleared direct Sekiyado, MACKO, Daigo, Yuki."
     )
 
+
 audio_queue = queue.Queue(maxsize=10)
 stop_event = threading.Event()
 
-def audio_reader_worker():
+
+class SpeechSegmenter:
+    """16kHz PCM音声を受け取り、無音区切りで発話単位にまとめてキューへ送る共通クラス"""
+    def __init__(self):
+        self.byte_buffer = bytearray()
+        self.speech_buffer = []
+        self.silence_chunks = 0
+        self.is_speaking = False
+
+        self.bytes_per_step = int(SAMPLE_RATE * 2 * CHUNK_DURATION)
+        self.max_silence_chunks = int(SILENCE_LIMIT_SEC / CHUNK_DURATION)
+        self.max_speech_chunks = int(MAX_SPEECH_SEC / CHUNK_DURATION)
+        self.min_speech_chunks = int(MIN_SPEECH_SEC / CHUNK_DURATION)
+
+    def feed_pcm16k(self, pcm_bytes: bytes):
+        self.byte_buffer.extend(pcm_bytes)
+        while len(self.byte_buffer) >= self.bytes_per_step:
+            raw_audio = bytes(self.byte_buffer[:self.bytes_per_step])
+            del self.byte_buffer[:self.bytes_per_step]
+            self._process_chunk(raw_audio)
+
+    def _process_chunk(self, raw_audio: bytes):
+        audio_chunk = np.frombuffer(raw_audio, dtype=np.int16)
+        rms = np.sqrt(np.mean((audio_chunk.astype(np.float32) / 32768.0) ** 2))
+
+        if rms > SILENCE_THRESHOLD:
+            self.is_speaking = True
+            self.speech_buffer.append(raw_audio)
+            self.silence_chunks = 0
+        else:
+            if self.is_speaking:
+                self.speech_buffer.append(raw_audio)
+                self.silence_chunks += 1
+                if self.silence_chunks >= self.max_silence_chunks or len(self.speech_buffer) >= self.max_speech_chunks:
+                    self.flush()
+
+    def flush(self):
+        if len(self.speech_buffer) >= self.min_speech_chunks:
+            full_pcm = b"".join(self.speech_buffer)
+            if audio_queue.full():
+                try:
+                    audio_queue.get_nowait()
+                except queue.Empty:
+                    pass
+            audio_queue.put(full_pcm)
+        self.speech_buffer = []
+        self.silence_chunks = 0
+        self.is_speaking = False
+
+
+def http_audio_reader_worker():
+    """従来の ffmpeg を使った HTTP MP3 ストリーム受信"""
+    print(f"[受信係: HTTP] {HTTP_STREAM_URL} へ接続します...")
     ffmpeg_cmd = [
-        "ffmpeg", "-i", STREAM_URL,
+        "ffmpeg", "-i", HTTP_STREAM_URL,
         "-f", "s16le", "-acodec", "pcm_s16le", "-ar", str(SAMPLE_RATE),
         "-ac", "1", "-loglevel", "warning", "-"
     ]
     process = subprocess.Popen(ffmpeg_cmd, stdout=subprocess.PIPE)
-    bytes_per_step = int(SAMPLE_RATE * 2 * CHUNK_DURATION)
-
-    speech_buffer = []
-    silence_chunks = 0
-    is_speaking = False
-
-    max_silence_chunks = int(SILENCE_LIMIT_SEC / CHUNK_DURATION)
-    max_speech_chunks = int(MAX_SPEECH_SEC / CHUNK_DURATION)
-    min_speech_chunks = int(MIN_SPEECH_SEC / CHUNK_DURATION)
+    segmenter = SpeechSegmenter()
 
     try:
         while not stop_event.is_set():
-            raw_audio = process.stdout.read(bytes_per_step)
+            raw_audio = process.stdout.read(segmenter.bytes_per_step)
             if not raw_audio:
-                print("\n[受信係] ストリームが切断されました。")
+                print("\n[受信係: HTTP] ストリームが切断されました。")
                 break
-
-            audio_chunk = np.frombuffer(raw_audio, dtype=np.int16)
-            rms = np.sqrt(np.mean((audio_chunk.astype(np.float32) / 32768.0) ** 2))
-
-            if rms > SILENCE_THRESHOLD:
-                is_speaking = True
-                speech_buffer.append(raw_audio)
-                silence_chunks = 0
-            else:
-                if is_speaking:
-                    speech_buffer.append(raw_audio)
-                    silence_chunks += 1
-                    if silence_chunks >= max_silence_chunks or len(speech_buffer) >= max_speech_chunks:
-                        if len(speech_buffer) >= min_speech_chunks:
-                            full_pcm = b"".join(speech_buffer)
-                            if audio_queue.full():
-                                try:
-                                    audio_queue.get_nowait()
-                                except queue.Empty:
-                                    pass
-                            audio_queue.put(full_pcm)
-                        speech_buffer = []
-                        silence_chunks = 0
-                        is_speaking = False
+            segmenter.feed_pcm16k(raw_audio)
     finally:
         process.kill()
 
+
+async def _ws_receive_loop():
+    """WebSocket から 48kHz PCM を受信し、16kHz に変換してセグメンターへ渡す（自動再接続付き）"""
+    segmenter = SpeechSegmenter()
+    downsample_ratio = WS_INPUT_SAMPLE_RATE // SAMPLE_RATE  # 48000 // 16000 = 3
+
+    while not stop_event.is_set():
+        try:
+            print(f"[受信係: WS] {WS_STREAM_URL} へ接続中...")
+            async with websockets.connect(WS_STREAM_URL, ping_interval=10, ping_timeout=10) as ws:
+                print(f"[受信係: WS] 接続完了！音声の受信を開始しました。")
+                async for message in ws:
+                    if stop_event.is_set():
+                        break
+                    if isinstance(message, bytes) and len(message) > 0:
+                        # int16 (48kHz) -> float32 -> 16kHz リサンプリング -> int16 bytes
+                        pcm_48k = np.frombuffer(message, dtype=np.int16).astype(np.float32)
+                        pcm_16k = resample_poly(pcm_48k, up=1, down=downsample_ratio)
+                        pcm_16k_bytes = np.clip(pcm_16k, -32768, 32767).astype(np.int16).tobytes()
+                        segmenter.feed_pcm16k(pcm_16k_bytes)
+        except Exception as e:
+            if stop_event.is_set():
+                break
+            print(f"\n[受信係: WS] 切断されました ({e})。2秒後に再接続します...")
+            segmenter.flush()  # 切断直前までの発話があれば処理へ回す
+            await asyncio.sleep(2.0)
+
+
+def ws_audio_reader_worker():
+    """WebSocket 受信ループをスレッド上で実行するラッパー"""
+    asyncio.run(_ws_receive_loop())
+
+
 def transcriber_worker(model_path: str):
-    # 一時WAVファイルを使い回してディスクI/Oを最小化
     tmp_wav = os.path.join(tempfile.gettempdir(), "atc_vulkan_chunk.wav")
 
     while not stop_event.is_set():
@@ -200,16 +266,16 @@ def transcriber_worker(model_path: str):
         live_aircraft = get_live_adsb_aircraft()
         dynamic_prompt = build_dynamic_prompt(live_aircraft)
 
-        # Radeon RX 6600M (Vulkan) で推論実行
         cmd = [
             WHISPER_EXE,
             "-m", model_path,
             "-f", tmp_wav,
             "-l", "en",
             "--prompt", dynamic_prompt,
-            "--suppress-regex", "PRAHA|RUZYNE|SHAMROCK|SPEEDBIRD|CSA|RYANAIR|FINNAIR",  # ← この2要素を追加！
-            "-nt",  # タイムスタンプ不要（純粋なテキストのみ出力）
-            "-np"   # ログ出力を抑制して高速化
+            "--suppress-regex", "PRAHA|RUZYNE|SHAMROCK|SPEEDBIRD|CSA|RYANAIR|FINNAIR|AEROFLOT",
+
+            "-nt",
+            "-np"
         ]
         res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="ignore")
         text = res.stdout.strip()
@@ -221,17 +287,13 @@ def transcriber_worker(model_path: str):
             alt = info["altitude_ft"]
 
             matched_flight = None
-            # パターンA: 抽出したコールサインがそのままADS-Bにいる
             if cs and cs in live_aircraft:
                 matched_flight = cs
-            # パターンB: 音声内の数字（例: "377", "63", "531"）が、今飛んでいるADS-B機の便名末尾と一致する
             elif not matched_flight:
                 for num in info["candidate_numbers"]:
-                    # 高度の数字と混同しないように除外
                     if alt and int(num) == alt // 100:
                         continue
                     matches = [f for f in live_aircraft.keys() if re.search(rf'^[A-Z]{{3}}0*{re.escape(num)}[A-Z]?$', f)]
-                    # 該当する数字の飛行機が上空に1機だけなら確定！
                     if len(matches) == 1:
                         matched_flight = matches[0]
                         break
@@ -242,17 +304,23 @@ def transcriber_worker(model_path: str):
                     ac = live_aircraft[matched_flight]
                     print(f"  🎯 【ADS-B一致！】{matched_flight} | 実機高度: {ac['alt']}ft | 座標: ({ac['lat']}, {ac['lon']}) | HEX: {ac['hex']}")
 
+
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Airband GPU Transcriber (WS / HTTP 切替対応)")
+    parser.add_argument("--mode", choices=["ws", "http"], default=STREAM_MODE, help="受信モード (ws または http)")
+    args = parser.parse_args()
+
     model_path = find_ggml_model()
     print(f"Radeon RX 6600M (Vulkan) エンジン準備完了: {os.path.basename(model_path)}")
 
-    reader_thread = threading.Thread(target=audio_reader_worker, daemon=True)
+    reader_target = ws_audio_reader_worker if args.mode == "ws" else http_audio_reader_worker
+    reader_thread = threading.Thread(target=reader_target, daemon=True)
     worker_thread = threading.Thread(target=transcriber_worker, args=(model_path,), daemon=True)
 
     reader_thread.start()
     worker_thread.start()
 
-    print("Vulkan GPU 推論 ＋ ADS-B動的連携モードで稼働開始（Ctrl+Cで即終了）...")
+    print(f"Vulkan GPU 推論 ＋ ADS-B動的連携モード [{args.mode.upper()}] で稼働開始（Ctrl+Cで即終了）...")
     try:
         while reader_thread.is_alive():
             time.sleep(0.5)
