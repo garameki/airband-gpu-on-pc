@@ -1,0 +1,16 @@
+# 1. Pythonの仮想環境（容量が大きく環境依存のため）
+venv/
+.venv/
+
+# 2. Whisperのモデルファイル（数GBありGitHubの上限に引っかかるため）
+models/
+*.bin
+*.gguf
+*.pt
+
+# 3. 実行バイナリ（whisper.cppやffmpeg等のexe・dll類）
+bin/
+
+# 4. Pythonのキャッシュファイル
+__pycache__/
+*.py[cod]
