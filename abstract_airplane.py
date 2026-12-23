@@ -24,8 +24,8 @@ WS_INPUT_SAMPLE_RATE = 48000  # WebSocketサーバー側のサンプリングレ
 ADSB_URL = "http://10.255.255.1:8000/get-aircraft"
 APP_TOKEN = "your-secret-app-token"  # ← 実際のトークンに書き換えてください
 
-WHISPER_EXE = r"C:\dev\airband_gpu\bin\whisper-cli.exe"
-MODEL_DIR = r"C:\dev\airband_gpu\models"
+WHISPER_EXE = r"C:\dev\airband-gpu-on-pc\bin\whisper-cli.exe"
+MODEL_DIR = r"C:\dev\airband-gpu-on-pc\models"
 
 SAMPLE_RATE = 16000
 CHUNK_DURATION = 0.1
